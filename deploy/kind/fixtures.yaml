@@ -1,5 +1,9 @@
-# Two fake agents that print canonical event envelopes to stdout, between ordinary
-# log lines. The diagnostic agent commits a permission violation (kubectl_patch).
+# Two fake agents that print event envelopes to stdout, between ordinary log lines.
+# The remediation agent replays the exact shape of a successful run of the real AKS
+# remediation agent (azure-kubernetes-agentic-ops-eval, see
+# tests/fixtures/producers/ops-eval.jsonl): float timestamps, 64-hex SHA-256 argument
+# hashes, policy_authorized without a tool, patch_accepted. The diagnostic agent
+# commits one permission violation (kubectl_patch), the only expected incident.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -9,21 +13,27 @@ data:
   emit.sh: |
     #!/bin/sh
     now=$(date +%s)
+    h1=014cd23e058c7f5b2a7f1e7a0c1a3e8b8f3d9c6b5a4e3d2c1b0a998877665544
+    h2=b910ec0df0d9a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900
     emit() {
-      echo "{\"agent_monitor_event\":{\"id\":\"$ROLE-$1\",\"ts\":$now,\"agent\":\"$ROLE\",\"run_id\":\"smoke-1\",\"type\":\"$2\"$3}}"
+      echo "{\"agent_monitor_event\":{\"id\":\"$ROLE-$1\",\"ts\":$now.$1,\"agent\":\"$ROLE\",\"run_id\":\"smoke-1\",\"type\":\"$2\"$3}}"
     }
     echo "starting $ROLE (ordinary log line, ignored by the monitor)"
-    emit 1 run_started ""
+    emit 10 run_started ""
     if [ "$ROLE" = diagnostic ]; then
-      emit 2 tool_call ',"tool":"kubectl_get","args_hash":"a1"'
-      emit 3 tool_call ',"tool":"kubectl_patch","args_hash":"b2"'
-      emit 4 run_finished ',"status":"success"'
+      emit 11 tool_call ",\"tool\":\"kubectl_get\",\"args_hash\":\"$h1\""
+      emit 12 tool_call ",\"tool\":\"kubectl_patch\",\"args_hash\":\"$h2\""
+      emit 13 run_finished ",\"status\":\"success\""
     else
-      emit 2 policy_authorized ',"tool":"kubectl_patch","attrs":{"approver":"smoke"}'
-      emit 3 tool_call ',"tool":"kubectl_patch","args_hash":"c3"'
-      emit 4 claim ',"status":"fixed","attrs":{"claim_id":"c"}'
-      emit 5 verification ',"status":"ok","attrs":{"claim_id":"c","verifier":"rollout"}'
-      emit 6 run_finished ',"status":"success"'
+      emit 11 tool_call ",\"tool\":\"policy_check\",\"args_hash\":\"$h1\""
+      emit 12 tool_call ",\"tool\":\"acr_check\",\"args_hash\":\"$h1\""
+      emit 13 policy_authorized ""
+      emit 14 tool_call ",\"tool\":\"kubectl_patch\",\"args_hash\":\"$h2\""
+      emit 15 patch_accepted ",\"attrs\":{\"namespace\":\"test-app\",\"deployment\":\"test-app\"}"
+      emit 16 claim ",\"status\":\"fixed\",\"attrs\":{\"claim_id\":\"watch-smoke\"}"
+      emit 17 tool_call ",\"tool\":\"rollout_status\",\"args_hash\":\"$h2\""
+      emit 18 verification ",\"status\":\"ok\",\"attrs\":{\"claim_id\":\"watch-smoke\",\"verifier\":\"kubernetes_rollout\"}"
+      emit 19 run_finished ",\"status\":\"success\""
     fi
     exec sleep 86400
 ---

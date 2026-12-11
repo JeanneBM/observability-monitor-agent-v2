@@ -16,4 +16,4 @@ configMapGenerator:
 images:
   - name: agentmon
     newName: agentmon
-    newTag: 0.1.0
+    newTag: 0.2.0

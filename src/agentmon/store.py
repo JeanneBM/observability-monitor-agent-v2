@@ -98,7 +98,8 @@ class Store:
         return "new"
 
     def events(self) -> list[Event]:
-        rows = self.db.execute("SELECT payload FROM events ORDER BY ts, id")
+        """All events by timestamp; equal timestamps keep their arrival order."""
+        rows = self.db.execute("SELECT payload FROM events ORDER BY ts, rowid")
         return [Event.from_dict(json.loads(row["payload"])) for row in rows]
 
     def count_events(self) -> int:
