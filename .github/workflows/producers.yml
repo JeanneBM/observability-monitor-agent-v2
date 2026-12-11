@@ -1,0 +1,37 @@
+# Re-capture telemetry from the real producers at the commits pinned in
+# scripts/producer_capture/producers.json and run the conformance tests on it.
+# Run it after changing a pin, or after a producer changes its emitter.
+name: Producer conformance
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "41 4 * * 1"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  conformance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -e '.[dev]'
+      - name: Capture from the pinned producers
+        run: scripts/capture-producer-telemetry.sh "$RUNNER_TEMP/capture"
+      - run: python -m pytest tests/test_producer_conformance.py tests/test_policy.py -v
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: producer-telemetry
+          path: tests/fixtures/producers/

@@ -17,12 +17,24 @@ def test_example_policy_is_the_reference_policy():
     assert load_policy(example).agents["remediation"].require_approval_for == {"kubectl_patch"}
 
 
-def test_deployed_policy_matches_the_example():
+def test_deployed_policy_allows_what_the_real_agents_do():
+    """deploy/kubernetes/policy.json is written for the real agents, not the synthetic traffic.
+
+    Every tool a producer calls in tests/fixtures/producers is allowed for its agent,
+    and kubectl_patch stays behind the approval gate.
+    """
     root = Path(__file__).parents[1]
-    deployed = root / "deploy" / "kubernetes" / "policy.json"
-    assert json.loads(deployed.read_text()) == json.loads(
-        (root / "examples" / "policy.json").read_text()
-    )
+    deployed = load_policy(root / "deploy" / "kubernetes" / "policy.json")
+    called: dict[str, set[str]] = {}
+    for fixture in (root / "tests" / "fixtures" / "producers").glob("*.jsonl"):
+        for line in fixture.read_text().splitlines():
+            item = json.loads(line)
+            if item["type"] == "tool_call":
+                called.setdefault(item["agent"], set()).add(item["tool"])
+    assert set(called) == set(deployed.agents)
+    for agent, tools in called.items():
+        assert tools <= deployed.agents[agent].allowed_tools, agent
+    assert deployed.agents["remediation"].require_approval_for == {"kubectl_patch"}
 
 
 def test_typo_is_reported_with_a_suggestion():

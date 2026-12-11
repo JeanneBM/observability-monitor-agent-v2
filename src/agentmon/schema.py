@@ -3,9 +3,18 @@
 Every monitored agent emits one JSON object per event. The monitor consumes raw
 telemetry only and never another agent's conclusions about itself.
 
-The wire format is intentionally compatible with the first Agent Monitor PoC, so
-existing emitters keep working. Two event types were added: ``policy_authorized``
-and ``policy_denied``, which record the outcome of an approval gate.
+The wire format is a superset of the first Agent Monitor PoC. Added on top of it:
+
+* ``policy_authorized`` and ``policy_denied``, the outcome of an approval gate.
+  ``tool`` is optional: the AKS remediation agent records the gate decision
+  before it knows which tool will carry it out. A grant without ``tool``
+  authorises the next approval-gated call, whatever the tool.
+* ``validation`` (the RAG client's answer gate) and ``patch_accepted`` (the
+  Kubernetes API accepted a patch), emitted by the real producers. They are
+  stored and counted; no rule depends on them.
+
+``tests/fixtures/producers`` holds telemetry captured from the producers' own
+code, and ``tests/test_producer_conformance.py`` keeps this contract honest.
 """
 
 from __future__ import annotations
@@ -30,9 +39,14 @@ EVENT_TYPES: Final = frozenset(
         "claim",  # the agent states an outcome, e.g. status="fixed"
         "verification",  # an independent check, status="ok" | "failed"
         "answer",  # a RAG answer with citations and retrieved ids
-        "policy_authorized",  # an approval gate allowed `tool`
-        "policy_denied",  # an approval gate refused `tool`
+        "policy_authorized",  # an approval gate allowed `tool` (or the next gated call)
+        "policy_denied",  # an approval gate refused `tool` (or every gated call)
         "run_finished",  # status="success" | "escalated" | "error"
+    }
+    | {
+        # Informational: stored and counted, not used by any rule.
+        "validation",  # an answer gate, status="accepted" | "rejected"
+        "patch_accepted",  # the Kubernetes API accepted a patch
     }
 )
 
@@ -148,12 +162,7 @@ class Event:
         ts = raw.get("ts")
         if isinstance(ts, bool) or not isinstance(ts, int | float) or not math.isfinite(ts):
             raise TelemetryError("bad_value", "ts must be a finite number")
-        tool = _text(
-            raw,
-            "tool",
-            required=kind in {"tool_call", "policy_authorized", "policy_denied"},
-            limit=MAX_TEXT_LENGTH,
-        )
+        tool = _text(raw, "tool", required=kind == "tool_call", limit=MAX_TEXT_LENGTH)
         attrs = raw.get("attrs", {})
         if not isinstance(attrs, Mapping):
             raise TelemetryError("bad_type", "attrs must be an object")

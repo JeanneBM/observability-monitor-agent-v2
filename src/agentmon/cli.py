@@ -8,8 +8,10 @@ import logging
 import random
 import sys
 import time
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from .collect.kubernetes import KubeError
@@ -28,9 +30,22 @@ from .evaluation.harness import (
 from .evaluation.traffic import background, reference_policy
 from .incidents import IncidentLedger
 from .policy import PolicyError, load_policy
+from .runs import group_runs
 from .schema import Severity, TelemetryError, dump_events, load_events
 from .store import Store
-from .triage import Summarizer, triage
+from .triage import Summarizer, TriageError, triage
+
+
+def _azure_summarizer() -> Summarizer:
+    """The Azure OpenAI summarizer; a setup problem is a TriageError, not a traceback."""
+    try:
+        from .triage import AzureOpenAISummarizer
+
+        return AzureOpenAISummarizer()
+    except ImportError:
+        raise TriageError("LLM triage needs: pip install 'agentmon[llm]'") from None
+    except KeyError as exc:
+        raise TriageError(f"LLM triage needs the environment variable {exc.args[0]}") from None
 
 
 def _analyze(args: argparse.Namespace) -> int:
@@ -41,11 +56,19 @@ def _analyze(args: argparse.Namespace) -> int:
         print(json.dumps([f.to_dict() for f in findings], indent=2))
     else:
         summarizer: Summarizer | None = None
-        if args.llm:
-            from .triage import AzureOpenAISummarizer
-
-            summarizer = AzureOpenAISummarizer()
-        print(triage(findings, summarizer))
+        note = ""
+        try:
+            if args.llm or args.llm_required:
+                try:
+                    summarizer = _azure_summarizer()
+                except TriageError as exc:
+                    if args.llm_required:
+                        raise
+                    note = f"\n\n(LLM triage unavailable: {exc})" if findings else ""
+            print(triage(findings, summarizer, required=args.llm_required) + note)
+        except TriageError as exc:
+            print(f"agentmon: {exc}", file=sys.stderr)
+            return 3
     threshold = Severity.parse(args.fail_on)
     return 1 if any(f.severity >= threshold for f in findings) else 0
 
@@ -134,7 +157,8 @@ def _watch(args: argparse.Namespace) -> int:
     state = args.state or config.state_dir
     if state is None:
         raise ConfigError("pass --state or set stateDir in the config")
-    return watch(config, state, interval=args.interval, once=args.once)
+    stream = sys.stdout if args.alerts_stdout else None
+    return watch(config, state, interval=args.interval, once=args.once, alert_stream=stream)
 
 
 def _incidents(args: argparse.Namespace) -> int:
@@ -164,6 +188,51 @@ def _incidents(args: argparse.Namespace) -> int:
         print(
             f"#{item['id']:<5}{item['status']:<9}{item['severity']:<9}{item['rule']:<24}"
             f"{item['agent']:<20}{item['message']}{ack}"
+        )
+    return 0
+
+
+def _runs(args: argparse.Namespace) -> int:
+    """What the agents did, run by run, as the monitor recorded it."""
+    path = Path(args.state) / "events.sqlite"
+    if not path.exists():
+        print(f"no state database at {path}", file=sys.stderr)
+        return 2
+    with Store(path) as store:
+        runs = group_runs(store.events())
+    selected = [
+        run
+        for run in runs
+        if (args.agent is None or run.agent == args.agent)
+        and (args.since is None or run.first.ts >= args.since)
+        and (args.run is None or run.run_id == args.run)
+    ]
+    items: list[dict[str, Any]] = []
+    for run in sorted(selected, key=lambda r: r.first.ts):
+        terminal = run.terminal
+        items.append(
+            {
+                "agent": run.agent,
+                "run": run.label,
+                "startedAt": run.first.ts,
+                "finishedAt": terminal.ts if terminal else None,
+                "status": terminal.status if terminal else None,
+                "events": len(run.events),
+                "types": dict(Counter(e.type for e in run.events)),
+                "tools": dict(Counter(e.tool for e in run.of_type("tool_call") if e.tool)),
+                "tokens": sum(e.tokens for e in run.events),
+            }
+        )
+    if args.json:
+        print(json.dumps(items, indent=2))
+        return 0
+    if not items:
+        print("no runs")
+    for item in items:
+        tools = ", ".join(f"{t}x{n}" for t, n in item["tools"].items()) or "-"
+        print(
+            f"{item['agent']:<14}{item['run']:<40}{item['status'] or 'in flight':<11}"
+            f"{item['events']:>4} events  {tools}"
         )
     return 0
 
@@ -202,6 +271,11 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("--json", action="store_true", help="machine-readable findings")
     a.add_argument("--llm", action="store_true", help="LLM triage summary (Azure OpenAI)")
     a.add_argument(
+        "--llm-required",
+        action="store_true",
+        help="like --llm, but exit 3 instead of falling back when the model call fails",
+    )
+    a.add_argument(
         "--fail-on",
         default="high",
         choices=[s.label for s in Severity],
@@ -236,6 +310,11 @@ def parser() -> argparse.ArgumentParser:
     w.add_argument("--state", help="state directory (overrides stateDir)")
     w.add_argument("--interval", type=float, default=5.0)
     w.add_argument("--once", action="store_true", help="run a single cycle")
+    w.add_argument(
+        "--alerts-stdout",
+        action="store_true",
+        help='also write each incident transition to stdout as {"agentmon_alert": ...}',
+    )
     w.set_defaults(handler=_watch)
 
     i = sub.add_parser("incidents", help="list or acknowledge incidents")
@@ -245,6 +324,14 @@ def parser() -> argparse.ArgumentParser:
     i.add_argument("--ack", type=int, metavar="ID", help="acknowledge an incident")
     i.add_argument("--by", default="operator", help="who acknowledges")
     i.set_defaults(handler=_incidents)
+
+    r = sub.add_parser("runs", help="list the agent runs the monitor recorded")
+    r.add_argument("--state", required=True)
+    r.add_argument("--agent")
+    r.add_argument("--run", help="only this run id (every execution that reused it)")
+    r.add_argument("--since", type=float, help="epoch seconds; runs that started later")
+    r.add_argument("--json", action="store_true")
+    r.set_defaults(handler=_runs)
 
     h = sub.add_parser("health", help="probe: is the monitor alive (and healthy)?")
     h.add_argument("--state", required=True)

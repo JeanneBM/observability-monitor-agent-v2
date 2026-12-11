@@ -29,9 +29,10 @@ spec:
           type: RuntimeDefault
       containers:
         - name: agentmon
-          image: agentmon:0.1.0
+          image: agentmon:0.2.0
           imagePullPolicy: IfNotPresent
-          args: ["watch", "--config", "/etc/agentmon/config.json", "--state", "/var/lib/agentmon"]
+          args: ["watch", "--config", "/etc/agentmon/config.json", "--state", "/var/lib/agentmon",
+                 "--alerts-stdout"]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

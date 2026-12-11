@@ -9,6 +9,11 @@ Outputs in the state directory:
 * ``alerts.jsonl``   append-only outbox of incident transitions (opened, escalated,
   resolved), meant to be tailed by a log shipper. The monitor itself makes no
   outbound network calls apart from its read-only sources.
+
+With ``alert_stream`` (``watch --alerts-stdout``) every transition is also written
+to that stream as one ``{"agentmon_alert": {...}}`` line, so a cluster's container
+log pipeline (Azure Monitor Container Insights, for example) delivers it without a
+sidecar. Both channels are written before the state commit: at-least-once.
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import FrameType
-from typing import Any
+from typing import Any, TextIO
 
 from . import __version__
 from .collect.base import Ingestor, Source, SourceReport
@@ -64,8 +69,10 @@ class Monitor:
         clock: Callable[[], float] = time.time,
         transport_factory: TransportFactory = default_transport,
         sources: Sequence[Source] | None = None,
+        alert_stream: TextIO | None = None,
     ) -> None:
         self.config = config
+        self.alert_stream = alert_stream
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.clock = clock
@@ -104,7 +111,8 @@ class Monitor:
         events = self.store.events()
         findings = analyze(events, self.policy, baseline=self.baseline, now=now)
         findings += [problem for report in reports for problem in report.problems]
-        live_runs = {(e.agent, e.run_id) for e in events}
+        # Labels, not raw run ids: an execution that reused a run id is its own run.
+        live_runs = {(run.agent, run.label) for run in group_runs(events)}
         transitions = self.ledger.reconcile(findings, now, live_runs)
         self.ledger.purge(now - cfg.incident_retention_seconds)
         self._publish_transitions(transitions)  # before commit: at-least-once delivery
@@ -128,6 +136,11 @@ class Monitor:
                 handle.write(json.dumps(transition.to_dict(), sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
+        if self.alert_stream is not None:
+            for transition in transitions:
+                line = json.dumps({"agentmon_alert": transition.to_dict()}, sort_keys=True)
+                self.alert_stream.write(line + "\n")
+            self.alert_stream.flush()
 
     def _health(
         self,
@@ -178,6 +191,7 @@ def watch(
     interval: float = 5.0,
     once: bool = False,
     max_consecutive_failures: int = 5,
+    alert_stream: TextIO | None = None,
 ) -> int:
     """Run cycles until SIGTERM/SIGINT or a ``stop`` file appears in the state directory."""
     if interval < 1:
@@ -190,7 +204,7 @@ def watch(
         stop.set()
 
     previous = {sig: signal.signal(sig, handle) for sig in (signal.SIGTERM, signal.SIGINT)}
-    monitor = Monitor(config, state_dir)
+    monitor = Monitor(config, state_dir, alert_stream=alert_stream)
     failures = 0
     try:
         while not stop.is_set() and not stop_file.exists():

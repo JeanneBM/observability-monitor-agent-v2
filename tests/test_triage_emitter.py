@@ -104,3 +104,26 @@ def test_explicit_finish_is_not_duplicated_and_blocks_further_events():
         json.loads(line)["agent_monitor_event"]["type"] for line in stream.getvalue().splitlines()
     ]
     assert types == ["run_started", "escalation", "run_finished"]
+
+
+def test_required_triage_never_falls_back():
+    from agentmon.triage import TriageError
+
+    class Broken:
+        def summarize(self, findings):
+            raise ConnectionError("https://secret-endpoint.example")
+
+    class Empty:
+        def summarize(self, findings):
+            return "  "
+
+    class Working:
+        def summarize(self, findings):
+            return "model summary"
+
+    with pytest.raises(TriageError, match="ConnectionError") as info:
+        triage([finding()], Broken(), required=True)
+    assert "secret-endpoint" not in str(info.value)
+    with pytest.raises(TriageError, match="empty"):
+        triage([finding()], Empty(), required=True)
+    assert triage([finding()], Working(), required=True) == "model summary"
