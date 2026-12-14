@@ -30,6 +30,14 @@ def test_defaults_are_omitted_on_the_wire():
 @pytest.mark.parametrize("kind", ["policy_authorized", "policy_denied"])
 def test_approval_gate_events_are_part_of_the_contract(kind):
     assert Event.from_dict(record(type=kind, tool="kubectl_patch")).tool == "kubectl_patch"
+    # The AKS remediation agent authorises before it knows the tool: tool is optional.
+    assert Event.from_dict(record(type=kind)).tool is None
+
+
+@pytest.mark.parametrize("kind", ["validation", "patch_accepted"])
+def test_informational_producer_events_are_accepted(kind):
+    event = Event.from_dict(record(type=kind, status="accepted", reason="free top-level key"))
+    assert event.type == kind
 
 
 @pytest.mark.parametrize(
@@ -49,7 +57,7 @@ def test_approval_gate_events_are_part_of_the_contract(kind):
         ({"attrs": []}, "bad_type"),
         ({"id": "x" * 201}, "too_long"),
         ({"type": "tool_call"}, "missing_field"),
-        ({"type": "policy_authorized"}, "missing_field"),
+        ({"type": "policy_authorized", "tool": ""}, "bad_type"),
     ],
 )
 def test_contract_violations_have_stable_codes(changes, code):

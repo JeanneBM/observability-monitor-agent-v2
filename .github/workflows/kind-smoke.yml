@@ -28,8 +28,8 @@ jobs:
           cluster_name: agentmon-smoke
       - name: Build and load the image
         run: |
-          docker build -t agentmon:0.1.0 .
-          kind load docker-image agentmon:0.1.0 --name agentmon-smoke
+          docker build -t agentmon:0.2.0 .
+          kind load docker-image agentmon:0.2.0 --name agentmon-smoke
       - name: Start fixture agents
         run: |
           kubectl create namespace agentic-ops
@@ -56,7 +56,8 @@ jobs:
           ok = (keys == ["permission_violation|diagnostic|smoke-1|tool:kubectl_patch"]
                 and source["status"] == "watching"
                 and source["agents"] == ["diagnostic", "remediation"]
-                and health["events"] == 10)
+                and health["events"] == 14
+                and source["rejected"] == 0)
           sys.exit(0 if ok else 1)
           PY
             then exit 0; fi

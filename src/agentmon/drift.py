@@ -63,7 +63,7 @@ def agent_stats(runs: Iterable[Run], window: int | None = None) -> dict[str, Age
     for run in runs:
         terminal = run.terminal
         if terminal is not None:
-            finished.setdefault(run.agent, []).append((terminal.ts, run.run_id, run))
+            finished.setdefault(run.agent, []).append((terminal.ts, run.label, run))
     out = {}
     for agent, items in finished.items():
         items.sort(key=lambda item: (item[0], item[1]))

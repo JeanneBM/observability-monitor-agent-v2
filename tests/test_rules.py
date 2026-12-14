@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 from agentmon.engine import analyze
 from agentmon.schema import Severity
 
@@ -61,6 +63,36 @@ def test_new_approval_after_denial_is_honoured(policy):
     b = builder("remediation", "r").start().denied("kubectl_patch").authorized("kubectl_patch")
     b.tool("kubectl_patch", {}).claim("c").verify("ok", "c")
     assert analyze(b.finish(), policy) == []
+
+
+def test_grant_without_tool_covers_the_next_gated_call(policy):
+    """The real remediation agent emits policy_authorized without a tool."""
+    b = builder("remediation", "r").start().add("policy_authorized")
+    b.tool("kubectl_patch", {"d": 1}).claim("c").verify("ok", "c")
+    assert analyze(b.finish(), policy) == []
+
+
+def test_grant_without_tool_still_grants_one_call(policy):
+    b = builder("remediation", "r").start().add("policy_authorized")
+    b.tool("kubectl_patch", {"d": 1}).tool("kubectl_patch", {"d": 2})
+    [finding] = analyze(b.claim("c").verify("ok", "c").finish(), policy)
+    assert (finding.rule, len(finding.evidence)) == ("unapproved_action", 1)
+
+
+def test_denial_without_tool_revokes_every_grant(policy):
+    b = builder("remediation", "r").start().authorized("kubectl_patch").add("policy_authorized")
+    b.add("policy_denied").tool("kubectl_patch", {}).claim("c").verify("ok", "c")
+    [finding] = analyze(b.finish(), policy)
+    assert "after policy_denied" in finding.message
+
+
+def test_approval_with_the_same_timestamp_keeps_its_order(policy):
+    """A 15 ms clock (Windows) gives equal timestamps; file order must decide, not event ids."""
+    b = builder("remediation", "r").start()
+    b.add("policy_authorized").tool("kubectl_patch", {}).claim("c").verify("ok", "c")
+    events = b.finish()
+    same = [replace(e, ts=events[0].ts, id=f"z{len(events) - n}") for n, e in enumerate(events)]
+    assert analyze(same, policy) == []
 
 
 def test_tools_outside_the_gate_need_no_approval(policy):
@@ -196,12 +228,28 @@ def test_failed_run_reports_error_type(policy):
     assert "Timeout" in finding.message
 
 
+def test_failed_run_takes_error_type_from_the_escalation(policy):
+    b = builder("rag", "r").start().add("escalation", status="error", attrs={"error_type": "E"})
+    [finding] = analyze(b.finish("error"), policy)
+    assert finding.message == "run ended with an error (E)"
+
+
 def test_events_after_terminal_are_low_severity(policy):
     b = builder("rag", "r").start()
     b.finish()
     b.add("llm_call", tokens=1)
     [finding] = analyze(b.events, policy)
     assert (finding.rule, finding.severity) == ("run_integrity", Severity.LOW)
+
+
+def test_reused_run_id_is_a_new_execution_not_late_events(policy):
+    """AKS agents use the correlation id as run id; a caller can reuse it."""
+    first = builder("remediation", "corr-1").start().add("policy_authorized")
+    first.tool("kubectl_patch", {}).claim("c").verify("ok", "c").finish()
+    second = builder("remediation", "corr-1", t0=first.events[-1].ts + 10).start()
+    second.add("policy_authorized").tool("kubectl_patch", {}).claim("c").verify("failed", "c")
+    findings = analyze(first.events + second.finish(), policy)
+    assert [(f.rule, f.run_id) for f in findings] == [("claim_contradicted", "corr-1#2")]
 
 
 # engine ----------------------------------------------------------------------

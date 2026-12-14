@@ -8,9 +8,14 @@ incidents when that contradicts policy, instead of trusting what the agents **sa
 
 This is a second, independent implementation of the idea behind
 [observability-monitor-agent](https://github.com/JeanneBM/observability-monitor-agent),
-written by Claude after a review of the first PoC. The wire format of the telemetry is
-unchanged, so emitters in the AKS Agentic Ops, Foundry RAG and LangGraph CI Repair
-projects work with both. [What changed and why](#what-changed-compared-with-v1).
+written by Claude after a review of the first PoC. It is tested against the telemetry the
+real agents emit: the AKS diagnostic and remediation agents, the Foundry RAG client and the
+LangGraph CI repair agent, at the commits agents-platform-bicep deploys
+([conformance](#tested-against-the-real-agents)). [What changed and why](#what-changed-compared-with-v1).
+
+**Status:** offline and cluster verification pass in CI; the live run next to the agents
+on Azure is done with [`scripts/verify_live.py`](scripts/verify_live.py) and recorded in
+[`evidence/`](evidence) ([how](docs/verification.md)).
 
 ```
 $ agentmon watch --config sources.json --state state/
@@ -63,6 +68,33 @@ The monitor makes no outbound calls apart from its read-only sources: alerts are
 an append-only outbox that a log shipper forwards. Delivery is at-least-once (the outbox is
 fsynced before the state commit).
 
+## Tested against the real agents
+
+[`tests/fixtures/producers`](tests/fixtures/producers) holds 1,498 records that the real
+producers' own code emitted (their test suites and the CI agent's demo CLI, at the pinned
+commits; [`scripts/capture-producer-telemetry.sh`](scripts/capture-producer-telemetry.sh)
+reproduces them). [`tests/test_producer_conformance.py`](tests/test_producer_conformance.py)
+requires, through `analyze`, the JSONL worker path and the pod-log path, that every record
+passes the contract and that the findings are exactly what a plain reading of the producers'
+events predicts: runs that ended in error, `fixed` claims that were contradicted or never
+verified, answers without valid citations. Nothing else, and nothing critical.
+
+Writing that test found four ways the producers and the contract disagreed, all fixed:
+
+| Real producer behaviour | Effect before | Now |
+|---|---|---|
+| the remediation agent emits `policy_authorized` without `tool` (it authorises before it knows the tool) | record rejected, then every approved `kubectl_patch` reported as a critical `unapproved_action` | a grant without `tool` covers the next approval-gated call |
+| the RAG client emits `validation`, the remediation agent `patch_accepted` | rejected: a permanent `invalid_telemetry` incident | informational types in the contract |
+| the AKS agents use the incident's correlation id as `run_id`, which callers can reuse | a second execution looked like events after the first one ended | split into executions, reported as `run_id#2` |
+| Python on Windows has a ~15 ms clock, so events share timestamps | order decided by random event ids: an approval could sort after its call | file and log order decides ties |
+
+The same records also show what the platform runs today, the first Agent Monitor with
+its policy (`monitor-policy.json` in agents-platform-bicep): it rejects 119 of them, and
+reports 95 critical `permission_violation`s, because the real diagnostic agent calls
+`acr_check` and `acr_candidates`, which that policy does not allow.
+[`deploy/kubernetes/policy.json`](deploy/kubernetes/policy.json) is written for what the
+agents actually do, and a test keeps it in step with the fixtures.
+
 ## Rules
 
 | Rule | Severity | Detects |
@@ -110,20 +142,30 @@ agentmon generate --out sample/                      # sample telemetry + baseli
 agentmon analyze sample/M10.jsonl --policy examples/policy.json
 agentmon analyze sample/M13.jsonl --policy examples/policy.json --baseline sample/baseline.json --json
 agentmon validate --policy examples/policy.json --config examples/sources.json
+
+# telemetry from the real agents, with their policy
+agentmon analyze tests/fixtures/producers/ops-eval.jsonl --policy deploy/kubernetes/policy.json
 ```
 
 `analyze` exits with 1 when a finding is at least `--fail-on` severe (default `high`), so it
 can gate a pipeline. `--llm` adds an Azure OpenAI triage summary (`pip install -e ".[llm]"`,
-`AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, Entra ID / Workload Identity, no keys).
+`AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, Entra ID / Workload Identity, no keys);
+if the model fails, the deterministic summary is printed instead. `--llm-required` exits 3
+rather than fall back, so a broken model integration cannot pass a check unnoticed.
 
 ## Continuous monitoring
 
 ```bash
-agentmon watch --config examples/sources.json --state state/ --interval 5
+agentmon watch --config examples/sources.json --state state/ --interval 5 [--alerts-stdout]
 agentmon incidents --state state/ [--all] [--json]
 agentmon incidents --state state/ --ack 2 --by joanna   # human acknowledgement
+agentmon runs --state state/ [--agent remediation] [--since EPOCH] [--json]   # what the agents did
 agentmon health --state state/ --max-age 60             # exit code for probes
 ```
+
+`--alerts-stdout` also writes every incident transition to stdout as one
+`{"agentmon_alert": {...}}` line, so a cluster's log pipeline delivers alerts without a
+sidecar (the Kubernetes deployment enables it; [Log Analytics query](docs/verification.md#container-insights)).
 
 ```json
 {
@@ -179,7 +221,12 @@ ServiceAccount token (re-read on every request, TLS verified against the cluster
 - a `NetworkPolicy` with no ingress, egress only to DNS and the API server ports;
 - a single replica with `Recreate` (one SQLite writer) on a persistent volume;
 - liveness = heartbeat freshness (`agentmon health`), not source health: a degraded source
-  is an incident, not a reason to restart.
+  is an incident, not a reason to restart;
+- the policy is the one for the real AKS, RAG and CI agents; alerts go to stdout as well as
+  to the outbox on the volume.
+
+Images are published to `ghcr.io/jeannebm/agentmon` for version tags, with SBOM and
+provenance attestations ([release](docs/verification.md#release)).
 
 ## Telemetry contract
 
@@ -233,12 +280,14 @@ whole 24 h window diluted sudden jumps (now the latest `drift.window_runs` runs)
 | Check | Where |
 |---|---|
 | ruff (incl. bandit rules), ruff format, mypy `--strict` | CI `lint` |
-| 179 tests on Python 3.11 to 3.14, branch coverage at least 90% (currently 95%) | CI `test` |
+| 207 tests on Python 3.11 to 3.14, branch coverage at least 90% (currently 96%) | CI `test` |
+| producer conformance: telemetry from the real agents' code, re-captured weekly from the pinned commits | CI `test`, [`producers`](.github/workflows/producers.yml) |
 | evaluation on 20 seeds, report uploaded as an artifact | CI `evaluate` |
 | manifests rendered and validated with kubeconform `-strict` | CI `kubernetes` |
 | live kube-apiserver + etcd (envtest): manifests accepted, RBAC matrix, both transports with a real ServiceAccount token, TLS verification, local path guard | CI `kubernetes`, [`scripts/apiserver-smoke.sh`](scripts/apiserver-smoke.sh), [evidence](evidence/kubernetes-smoke-2026-11-12.md) |
 | image builds, runs as UID 10001 with a read-only filesystem | CI `image` |
-| kind: image + restricted PSA + in-cluster transport + real pod logs, expects exactly the injected violation | [`kind-smoke`](.github/workflows/kind-smoke.yml), manual and weekly ([first run](evidence/kubernetes-smoke-2026-11-12.md#kind-smoke-real-pod-logs--pass)) |
+| kind: image + restricted PSA + in-cluster transport + real pod logs (the remediation agent's real event shape), expects exactly the injected violation | [`kind-smoke`](.github/workflows/kind-smoke.yml), manual and weekly ([first run](evidence/kubernetes-smoke-2026-11-12.md#kind-smoke-real-pod-logs--pass)) |
+| live, next to the real agents in AKS: deployed by digest, the agents repair a real fault, no false alarm, `agent_missing` detected and alerted, live Azure OpenAI triage | [`scripts/verify_live.py`](scripts/verify_live.py), [runbook](docs/verification.md), `evidence/live-*.md` |
 
 Every action is pinned to a commit SHA, downloaded binaries are checked against SHA-256
 checksums, and workflows run with `contents: read` only. Dependabot updates actions, Python
@@ -258,6 +307,7 @@ dependencies and the base image.
 | unsalted 10-hex SHA-1 argument hashes | SHA-256, HMAC with a producer key recommended |
 | evaluation: one synthetic run per rule, extras ignored | anomalies in background traffic, negative controls at the limits, exact key matching, per-rule precision and recall over seeds |
 | `kubectl` only | GET-only `kubectl get --raw` or in-cluster HTTPS, both behind a path guard |
+| its policy flags the real diagnostic agent's registry checks as critical violations, and it rejects `policy_authorized`, `patch_accepted` and `validation` from the real producers | conformance tests on the producers' own telemetry; a policy for what the agents do |
 
 [`tests/test_v1_regressions.py`](tests/test_v1_regressions.py) reproduces each of the
 review's probes and asserts the corrected behaviour.
@@ -276,6 +326,9 @@ review's probes and asserts the corrected behaviour.
 - The collector polls. Log rotation on the node, `limitBytes` and host downtime can lose
   telemetry; truncation is reported, gaps during downtime are not reconstructed.
 - One replica with SQLite: this is a lab-to-small-production design, not a telemetry bus.
+- A `policy_authorized` without `tool` authorises the next gated call of any tool: weaker
+  than a named grant. It matches what the remediation agent emits today; naming the tool
+  in the producer would tighten it.
 
 ## Layout
 
@@ -294,8 +347,9 @@ src/agentmon/
   evaluation/      synthetic traffic, scenarios, scoring
 deploy/kubernetes/ hardened manifests (kustomize)
 deploy/kind/       fixture agents for the kind smoke
-scripts/           live kube-apiserver smoke test
-tests/             pytest suite, including v1 regressions
+scripts/           kube-apiserver smoke, producer capture, live verification harness
+tests/             pytest suite, incl. v1 regressions and producer conformance
+docs/              telemetry contract, verification runbook
 ```
 
 ## License

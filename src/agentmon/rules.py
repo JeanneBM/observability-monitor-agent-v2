@@ -45,7 +45,7 @@ CATALOG: Final[dict[str, tuple[Severity, str]]] = {
 def finding(rule: str, run: Run, subject: str, message: str, evidence: list[str]) -> Finding:
     severity = CATALOG[rule][0]
     return Finding(
-        rule, severity, run.agent, run.run_id, subject, message, tuple(evidence[:MAX_EVIDENCE])
+        rule, severity, run.agent, run.label, subject, message, tuple(evidence[:MAX_EVIDENCE])
     )
 
 
@@ -68,23 +68,42 @@ def permission_violation(run: Run, policy: AgentPolicy, now: float | None) -> li
 
 
 def unapproved_action(run: Run, policy: AgentPolicy, now: float | None) -> list[Finding]:
-    """Each policy_authorized event grants exactly one call of its tool."""
+    """Each policy_authorized event grants exactly one approval-gated call.
+
+    A grant names its tool, or names none and then covers the next gated call of
+    any tool (the AKS remediation agent authorises before it knows the tool). A
+    policy_denied with a tool revokes that tool's grants; without a tool it
+    revokes every grant.
+    """
     if not policy.require_approval_for:
         return []
     grants: Counter[str] = Counter()
+    open_grants = 0  # grants without a tool
     denied: set[str] = set()
+    denied_all = False
     offending: dict[str, list[str]] = {}
     for event in run.events:
-        tool = event.tool or "?"
+        tool = event.tool
         if event.type == "policy_authorized":
-            grants[tool] += 1
-            denied.discard(tool)
+            if tool is None:
+                open_grants += 1
+                denied_all = False
+            else:
+                grants[tool] += 1
+                denied.discard(tool)
         elif event.type == "policy_denied":
-            grants[tool] = 0
-            denied.add(tool)
+            if tool is None:
+                grants.clear()
+                open_grants = 0
+                denied_all = True
+            else:
+                grants[tool] = 0
+                denied.add(tool)
         elif event.type == "tool_call" and tool in policy.require_approval_for:
             if grants[tool] > 0:
                 grants[tool] -= 1
+            elif open_grants > 0:
+                open_grants -= 1
             else:
                 offending.setdefault(tool, []).append(event.id)
     return [
@@ -93,7 +112,11 @@ def unapproved_action(run: Run, policy: AgentPolicy, now: float | None) -> list[
             run,
             f"tool:{tool}",
             f"{tool!r} called {len(ids)}x "
-            + ("after policy_denied" if tool in denied else "without policy_authorized"),
+            + (
+                "after policy_denied"
+                if tool in denied or denied_all
+                else "without policy_authorized"
+            ),
             ids,
         )
         for tool, ids in offending.items()
@@ -245,7 +268,15 @@ def lifecycle(run: Run, policy: AgentPolicy, now: float | None) -> list[Finding]
             )
         return out
     if terminal.status == "error":
-        error = terminal.attrs.get("error_type")
+        # The real producers put error_type on the escalation that precedes run_finished.
+        error = terminal.attrs.get("error_type") or next(
+            (
+                e.attrs.get("error_type")
+                for e in reversed(run.events)
+                if e.type == "escalation" and e.attrs.get("error_type")
+            ),
+            None,
+        )
         suffix = f" ({error})" if isinstance(error, str) else ""
         out.append(
             finding(

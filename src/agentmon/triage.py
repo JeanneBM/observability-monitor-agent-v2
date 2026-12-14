@@ -23,6 +23,10 @@ MAX_FIELD = 300
 MAX_FINDINGS = 200
 
 
+class TriageError(RuntimeError):
+    """The model summary was required (live verification) and could not be produced."""
+
+
 class Summarizer(Protocol):
     def summarize(self, findings: Sequence[Finding]) -> str: ...
 
@@ -110,14 +114,25 @@ class AzureOpenAISummarizer:
         return response.choices[0].message.content or ""
 
 
-def triage(findings: Sequence[Finding], summarizer: Summarizer | None = None) -> str:
-    """Summarise findings; fall back to the offline summary if the model fails."""
+def triage(
+    findings: Sequence[Finding], summarizer: Summarizer | None = None, *, required: bool = False
+) -> str:
+    """Summarise findings; fall back to the offline summary if the model fails.
+
+    ``required`` turns the fallback into a :class:`TriageError`. It exists for live
+    verification, where a silent fallback would hide a broken model integration.
+    """
     if not findings:
         return "No anomalies detected."
     offline = OfflineSummarizer()
     if summarizer is None:
         return offline.summarize(findings)
     try:
-        return summarizer.summarize(findings)
+        summary = summarizer.summarize(findings)
     except Exception as exc:  # noqa: BLE001 - detection must never depend on the model
+        if required:
+            raise TriageError(f"LLM triage failed: {type(exc).__name__}") from None
         return offline.summarize(findings) + f"\n\n(LLM triage unavailable: {type(exc).__name__})"
+    if required and not summary.strip():
+        raise TriageError("LLM triage returned an empty summary")
+    return summary

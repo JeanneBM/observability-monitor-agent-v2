@@ -1,0 +1,14 @@
+{
+  "ops-eval": {
+    "repository": "JeanneBM/azure-kubernetes-agentic-ops-eval",
+    "ref": "24a30cf3987d22d4fdf19b19a780b7e35524385d"
+  },
+  "rag-assistant": {
+    "repository": "JeanneBM/azure-foundry-rag-assistant",
+    "ref": "56a5767a07adba23bf9951f3b32236a43fc9c280"
+  },
+  "ci-repair": {
+    "repository": "JeanneBM/langgraph-ci-repair-agent",
+    "ref": "14a9dc08d5f97e761d860bdf86a0fa3a74501378"
+  }
+}

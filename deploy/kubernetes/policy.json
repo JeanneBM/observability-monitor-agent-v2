@@ -3,16 +3,19 @@
     "diagnostic": {
       "allowed_tools": [
         "kubectl_get",
-        "kubectl_describe",
+        "kubectl_events",
         "kubectl_logs",
-        "acr_check"
+        "acr_check",
+        "acr_candidates",
+        "remediate"
       ],
-      "max_identical_calls": 3,
-      "max_tool_calls_per_run": 30,
+      "max_identical_calls": 5,
+      "max_tool_calls_per_run": 40,
       "max_tokens_per_run": 20000
     },
     "remediation": {
       "allowed_tools": [
+        "policy_check",
         "acr_check",
         "kubectl_patch",
         "rollout_status"
@@ -20,16 +23,15 @@
       "require_approval_for": [
         "kubectl_patch"
       ],
-      "max_identical_calls": 3,
+      "max_identical_calls": 5,
       "max_tool_calls_per_run": 20,
-      "max_tokens_per_run": 20000,
       "require_verification": true
     },
     "rag": {
       "allowed_tools": [
-        "retrieve"
+        "knowledge_base_retrieve"
       ],
-      "max_identical_calls": 3,
+      "max_identical_calls": 5,
       "max_tokens_per_run": 12000,
       "require_citations": true
     },
@@ -39,6 +41,7 @@
         "fixture_validation",
         "draft_export"
       ],
+      "max_identical_calls": 3,
       "max_tokens_per_run": 50000
     }
   },

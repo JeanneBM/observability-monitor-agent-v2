@@ -149,4 +149,66 @@ def test_health_require_ok(tmp_path):
 def test_version(command, capsys):
     with pytest.raises(SystemExit):
         main(command)
-    assert "agentmon 0.1.0" in capsys.readouterr().out
+    assert "agentmon 0.2.0" in capsys.readouterr().out
+
+
+def test_watch_alerts_on_stdout_match_the_outbox(tmp_path, capsys):
+    source = tmp_path / "rag.jsonl"
+    append(source, record(ts=time.time(), type="answer", citations=["x"], retrieved=["y"]))
+    config = write_config(
+        tmp_path, [{"type": "jsonl", "name": "rag", "path": "rag.jsonl", "agent": "rag"}]
+    )
+    state = tmp_path / "state"
+    capsys.readouterr()
+    args = ["watch", "--config", str(config), "--state", str(state), "--once"]
+    assert main([*args, "--alerts-stdout"]) == 0
+    printed = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    outbox = [json.loads(line) for line in (state / "alerts.jsonl").read_text().splitlines()]
+    assert [line["agentmon_alert"] for line in printed] == outbox
+    assert outbox[0]["transition"] == "opened"
+
+
+def test_llm_required_fails_loudly_without_a_model(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+    monkeypatch.delenv("AZURE_OPENAI_DEPLOYMENT", raising=False)
+    main(["generate", "--out", str(tmp_path)])
+    events = str(tmp_path / "M01.jsonl")
+    capsys.readouterr()
+    assert main(["analyze", events, "--policy", POLICY, "--llm-required"]) == 3
+    assert "LLM triage needs" in capsys.readouterr().err
+    # Plain --llm keeps the deterministic report and says why the model was not used.
+    assert main(["analyze", events, "--policy", POLICY, "--llm"]) == 1
+    out = capsys.readouterr().out
+    assert "permission_violation" in out
+    assert "LLM triage unavailable: LLM triage needs" in out
+
+
+def test_runs_lists_what_the_agents_did(tmp_path, capsys):
+    source = tmp_path / "rag.jsonl"
+    now = time.time()
+    append(
+        source,
+        record(id="a", ts=now, run_id="q1", type="run_started"),
+        record(id="b", ts=now + 1, run_id="q1", type="tool_call", tool="retrieve"),
+        record(id="c", ts=now + 2, run_id="q1", type="llm_call", tokens=900),
+        record(id="d", ts=now + 3, run_id="q1", type="run_finished", status="success"),
+        record(id="e", ts=now + 4, run_id="q1", type="run_started"),
+    )
+    config = write_config(
+        tmp_path, [{"type": "jsonl", "name": "rag", "path": "rag.jsonl", "agent": "rag"}]
+    )
+    state = str(tmp_path / "state")
+    assert main(["watch", "--config", str(config), "--state", state, "--once"]) == 0
+    capsys.readouterr()
+    assert main(["runs", "--state", state, "--json", "--run", "q1"]) == 0
+    first, second = json.loads(capsys.readouterr().out)
+    assert (first["run"], first["status"], first["tools"], first["tokens"]) == (
+        "q1",
+        "success",
+        {"retrieve": 1},
+        900,
+    )
+    assert (second["run"], second["status"]) == ("q1#2", None)
+    assert main(["runs", "--state", state, "--since", str(now + 3.5)]) == 0
+    assert "in flight" in capsys.readouterr().out
+    assert main(["runs", "--state", str(tmp_path / "nowhere")]) == 2
